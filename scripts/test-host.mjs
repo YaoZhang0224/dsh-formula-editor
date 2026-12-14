@@ -37,17 +37,33 @@ const routes = new Map()
  * `Origin` that disagrees with `Host`, and any request without the session cookie.
  */
 const SESSION_COOKIE = 'dsh-auth-test=valid'
+
+/** The fence's verdict, shared by the framework stub and the service the routes see. */
+function fenceVerdict(request) {
+  const headers = request.headers
+  const host = headers.host
+  if (typeof host !== 'string') return 403
+  const hostname = host.replace(/:\d+$/u, '')
+  if (hostname !== '127.0.0.1' && hostname !== 'localhost' && hostname !== '[::1]') return 403
+  if (headers['sec-fetch-site'] === 'cross-site') return 403
+  if (typeof headers.origin === 'string' && new URL(headers.origin).host !== host) return 403
+  const cookie = typeof headers.cookie === 'string' ? headers.cookie : ''
+  return cookie.includes(SESSION_COOKIE) ? undefined : 401
+}
+
+/**
+ * How often a *handler* asked the fence for a verdict.
+ *
+ * On DSH 0.3 the framework has already admitted the request and the handler receives a
+ * Peer, so this must stay at zero: a handler that re-checks is running the old code
+ * path, and on a real 0.3 host that path answers 503 to everything.
+ */
+let handlerFenceCalls = 0
+
 const connection = {
   requestRejection(request) {
-    const headers = request.headers
-    const host = headers.host
-    if (typeof host !== 'string') return 403
-    const hostname = host.replace(/:\d+$/u, '')
-    if (hostname !== '127.0.0.1' && hostname !== 'localhost' && hostname !== '[::1]') return 403
-    if (headers['sec-fetch-site'] === 'cross-site') return 403
-    if (typeof headers.origin === 'string' && new URL(headers.origin).host !== host) return 403
-    const cookie = typeof headers.cookie === 'string' ? headers.cookie : ''
-    return cookie.includes(SESSION_COOKIE) ? undefined : 401
+    handlerFenceCalls += 1
+    return fenceVerdict(request)
   },
 }
 
@@ -164,14 +180,37 @@ const ctx = {
  * do; expose the fake there too so both lookups agree. */
 Object.defineProperty(ctx, 'connection', { value: connection, enumerable: true })
 
+/** How many times the fake fence was consulted; the admitted path must not call it. */
+let fenceCalls = 0
+
+/**
+ * The framework's side of admission, standing in for DSH's WebServer.
+ *
+ * DSH 0.3 resolves a route's `auth` policy *before* dispatch and hands the admitted
+ * `Peer` to the handler; a route that declares no policy is served anonymously. That
+ * is the exact shape this test has to reproduce, because the failure it guards against
+ * — a route silently defaulting to anonymous — is invisible from inside the handler.
+ */
+function authorize(route, req) {
+  if (route.auth === undefined || route.auth === 'anonymous') return { kind: 'allow' }
+  if (route.auth !== 'required') throw new Error(`unknown auth policy ${route.auth}`)
+  fenceCalls += 1
+  const rejection = fenceVerdict(req)
+  if (rejection !== undefined) return { kind: 'deny', status: rejection }
+  return { kind: 'allow', peer: { principal: { kind: 'owner' } } }
+}
+
 /**
  * One request/response round trip against a registered route.
  *
  * The default headers carry the browser-session cookie and a loopback `Host` because
  * every route now runs behind DSH's trust fence; pass `headers` to override either and
  * drive a rejection.
+ *
+ * Pass `legacy: true` to model DSH 0.2, where no policy machinery exists: the route
+ * gets two arguments and has to fence for itself.
  */
-function call(kind, path, { method = 'GET', body, headers = {}, url } = {}) {
+function call(kind, path, { method = 'GET', body, headers = {}, url, legacy = false } = {}) {
   const route = routes.get(`${kind} ${path}`)
   assert.ok(route !== undefined, `route ${kind} ${path} is not registered`)
   return new Promise((accept) => {
@@ -202,7 +241,17 @@ function call(kind, path, { method = 'GET', body, headers = {}, url } = {}) {
         accept(this)
       },
     }
-    route.handler(req, res)
+    if (legacy) {
+      route.handler(req, res)
+      return
+    }
+    const admission = authorize(route, req)
+    if (admission.kind === 'deny') {
+      res.writeHead(admission.status, { 'cache-control': 'no-store' })
+      res.end()
+      return
+    }
+    route.handler(req, res, admission.peer)
   })
 }
 
@@ -220,6 +269,14 @@ assert.deepEqual(
   ],
 )
 console.log('routes registered: 3')
+
+/* Every route must name its policy. An omitted `auth` is served anonymously in DSH
+ * 0.3, so leaving it off would quietly publish the OCR endpoint to any page that can
+ * reach the port — the fence in the handler would never even run. */
+for (const [key, route] of routes) {
+  assert.equal(route.auth, 'required', `${key} declares auth: 'required'`)
+}
+console.log('routes: every route declares auth: required')
 
 /* ---------------------------------------------------------------- assets */
 
@@ -382,6 +439,41 @@ for (const [label, headers, status] of cases) {
   }
 }
 console.log('trust fence: 403 on rebound host / cross-site / origin mismatch, 401 without cookie, on all 3 routes')
+
+/* The fence above ran in the framework, before dispatch. The handler must not run it a
+ * second time: on a real 0.3 host the old in-handler path answers 503 to everything,
+ * which is the outage this release fixes. */
+assert.equal(handlerFenceCalls, 0, 'an admitted request is never re-fenced inside the handler')
+console.log('trust fence: handlers trust the framework admission (no second check)')
+
+/* DSH 0.2 has no route policy and no Peer, so the same routes must still fence for
+ * themselves there. One admitted and one rejected request per route proves both halves
+ * of the compatibility branch: it stays out of the way when admitted, and it refuses
+ * when not. */
+for (const [kind, path] of [['exact', OCR], ['exact', SETTINGS], ['prefix', ASSET_ROUTE]]) {
+  const before = handlerFenceCalls
+  const ok = await call(kind, path, {
+    method: kind === 'exact' ? 'POST' : 'GET',
+    headers: { 'content-type': 'application/json' },
+    body: kind === 'exact' ? '{}' : undefined,
+    url: path,
+    legacy: true,
+  })
+  assert.notEqual(ok.status, 401, `${path} admitted on 0.2`)
+  assert.notEqual(ok.status, 403, `${path} admitted on 0.2`)
+  assert.equal(handlerFenceCalls, before + 1, `${path} fences for itself on 0.2`)
+
+  const refused = await call(kind, path, {
+    method: kind === 'exact' ? 'POST' : 'GET',
+    headers: { 'content-type': 'application/json', host: 'evil.example:55678' },
+    body: kind === 'exact' ? '{}' : undefined,
+    url: path,
+    legacy: true,
+  })
+  assert.equal(refused.status, 403, `${path} refuses a rebound host on 0.2`)
+}
+handlerFenceCalls = 0
+console.log('0.2 compatibility: the handler fences itself only when no Peer was handed in')
 
 const noImage = await call('exact', OCR, {
   method: 'POST',

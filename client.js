@@ -1214,7 +1214,12 @@ const PANEL_ID = 'dsh-formula-editor'
  * Vendor assets
  * ------------------------------------------------------------------ */
 
-/** Same-origin `<script>` loading, cached per URL so remounts cost nothing. */
+/**
+ * Same-origin `<script>` loading, cached per URL so remounts cost nothing.
+ *
+ * A rejected load is evicted instead of cached: the host route can come back (a plugin
+ * update, a profile reload) and the page must be able to retry without a full refresh.
+ */
 const scriptCache = new Map()
 
 function loadScript(url) {
@@ -1225,51 +1230,61 @@ function loadScript(url) {
     element.src = url
     element.async = true
     element.onload = () => { accept(true) }
-    element.onerror = () => { refuse(new Error(`failed to load ${url}`)) }
+    element.onerror = () => {
+      element.remove()
+      scriptCache.delete(url)
+      refuse(new Error(`failed to load ${url}`))
+    }
     document.head.appendChild(element)
   })
   scriptCache.set(url, pending)
   return pending
 }
 
-/** Load KaTeX once, with the stylesheet that points at the bundled fonts. */
-const katexReady = (() => {
+/**
+ * Cache one loader's in-flight promise, but forget it when it fails.
+ *
+ * Each loader below memoises its promise so remounts do not re-fetch. A failure has to
+ * clear that slot, otherwise the first 503 pins the editor to an error state for the
+ * rest of the page's life. `reset` lets the retry button drop the slot as well.
+ */
+function memoize(load) {
   let pending = null
-  return () => {
+  const ready = () => {
     if (pending !== null) return pending
-    pending = (async () => {
-      if (document.getElementById('dsh-formula-editor-katex-css') === null) {
-        const link = document.createElement('link')
-        link.id = 'dsh-formula-editor-katex-css'
-        link.rel = 'stylesheet'
-        link.href = `${ASSETS}/katex/katex.min.css`
-        document.head.appendChild(link)
-      }
-      await loadScript(`${ASSETS}/katex/katex.min.js`)
-      return window.katex
-    })()
-    return pending
+    const attempt = load()
+    pending = attempt
+    attempt.catch(() => { if (pending === attempt) pending = null })
+    return attempt
   }
-})()
+  ready.reset = () => { pending = null }
+  return ready
+}
+
+/** Load KaTeX once, with the stylesheet that points at the bundled fonts. */
+const katexReady = memoize(async () => {
+  if (document.getElementById('dsh-formula-editor-katex-css') === null) {
+    const link = document.createElement('link')
+    link.id = 'dsh-formula-editor-katex-css'
+    link.rel = 'stylesheet'
+    link.href = `${ASSETS}/katex/katex.min.css`
+    document.head.appendChild(link)
+  }
+  await loadScript(`${ASSETS}/katex/katex.min.js`)
+  return window.katex
+})
 
 /** Load the three conversion libraries, in the order their globals appear. */
-const convertReady = (() => {
-  let pending = null
-  return () => {
-    if (pending !== null) return pending
-    pending = (async () => {
-      await loadScript(`${ASSETS}/vendor/temml.min.js`)
-      await loadScript(`${ASSETS}/vendor/mathml2omml.js`)
-      await loadScript(`${ASSETS}/vendor/tex2typst.min.js`)
-      return {
-        temml: window.temml,
-        mml2omml: globalThis.__mml2omml,
-        tex2typst: window.tex2typst,
-      }
-    })()
-    return pending
+const convertReady = memoize(async () => {
+  await loadScript(`${ASSETS}/vendor/temml.min.js`)
+  await loadScript(`${ASSETS}/vendor/mathml2omml.js`)
+  await loadScript(`${ASSETS}/vendor/tex2typst.min.js`)
+  return {
+    temml: window.temml,
+    mml2omml: globalThis.__mml2omml,
+    tex2typst: window.tex2typst,
   }
-})()
+})
 
 /**
  * Load MathLive, the editable formula surface.
@@ -1280,35 +1295,28 @@ const convertReady = (() => {
  * manual: this is a desktop editor, and the on-screen keyboard would cover the
  * panel.
  */
-const mathliveReady = (() => {
-  let pending = null
-  return () => {
-    if (pending !== null) return pending
-    pending = (async () => {
-      const sheets = [
-        ['dsh-formula-editor-mathlive-css', 'mathlive-static.css'],
-        ['dsh-formula-editor-mathlive-fonts', 'mathlive-fonts.css'],
-      ]
-      for (const [id, file] of sheets) {
-        if (document.getElementById(id) === null) {
-          const link = document.createElement('link')
-          link.id = id
-          link.rel = 'stylesheet'
-          link.href = `${ASSETS}/mathlive/${file}`
-          document.head.appendChild(link)
-        }
-      }
-      await loadScript(`${ASSETS}/mathlive/mathlive.min.js`)
-      const Element = window.MathfieldElement
-      if (typeof Element !== 'function') throw new Error('MathLive did not define MathfieldElement')
-      Element.fontsDirectory = null
-      Element.soundsDirectory = null
-      Element.defaultVirtualKeyboardMode = 'manual'
-      return Element
-    })()
-    return pending
+const mathliveReady = memoize(async () => {
+  const sheets = [
+    ['dsh-formula-editor-mathlive-css', 'mathlive-static.css'],
+    ['dsh-formula-editor-mathlive-fonts', 'mathlive-fonts.css'],
+  ]
+  for (const [id, file] of sheets) {
+    if (document.getElementById(id) === null) {
+      const link = document.createElement('link')
+      link.id = id
+      link.rel = 'stylesheet'
+      link.href = `${ASSETS}/mathlive/${file}`
+      document.head.appendChild(link)
+    }
   }
-})()
+  await loadScript(`${ASSETS}/mathlive/mathlive.min.js`)
+  const Element = window.MathfieldElement
+  if (typeof Element !== 'function') throw new Error('MathLive did not define MathfieldElement')
+  Element.fontsDirectory = null
+  Element.soundsDirectory = null
+  Element.defaultVirtualKeyboardMode = 'manual'
+  return Element
+})
 
 /**
  * MathLive parks its caret in `\placeholder{}` nodes. Those are editing
@@ -1444,6 +1452,11 @@ const CSS = `
 .dsffe-empty { color:var(--dsw-alias-label-secondary); font-size:12px; }
 .dsffe-err { color:var(--dsw-alias-state-error-primary); font-size:12px; white-space:pre-wrap;
   word-break:break-word; }
+/* The retry sits on the error's own baseline, not on a new line: a one-line error
+   should stay one line tall in a panel this narrow. */
+.dsffe-err-retry { margin-left:8px; padding:0; border:none; background:none;
+  color:var(--dsw-alias-label-primary); font:inherit; font-size:12px;
+  text-decoration:underline; cursor:pointer; }
 .dsffe-status { font-size:12px; color:var(--dsw-alias-label-secondary); min-height:16px; }
 .dsffe-status.dsffe-good { color:var(--dsw-alias-state-success-primary); }
 .dsffe-status.dsffe-bad { color:var(--dsw-alias-state-error-primary); }
@@ -1829,23 +1842,49 @@ function FormulaEditor(props) {
   const texRef = React.useRef('')
   texRef.current = tex
 
+  /* Which attempt at loading the vendor bundles this render belongs to. A failed
+   * load is recoverable — the host route can be missing for a moment, e.g. while the
+   * plugin is being updated — so the retry button below bumps this and both effects
+   * run again. Without it the first failure pinned the editor to its error state
+   * until the whole page was refreshed. */
+  const [attempt, setAttempt] = React.useState(0)
+  const [loadFailed, setLoadFailed] = React.useState(false)
+
   React.useEffect(() => {
     let alive = true
     katexReady().then(() => { if (alive) setReady(true) }, (problem) => {
-      if (alive) setError(`预览组件加载失败：${problem.message}`)
+      if (!alive) return
+      setLoadFailed(true)
+      setError(`预览组件加载失败：${problem.message}`)
     })
     return () => { alive = false }
-  }, [])
+  }, [attempt])
 
   /* The editable formula surface. MathLive is loaded once for the whole page;
    * the field only mounts after it is defined so the element upgrades. */
   React.useEffect(() => {
     let alive = true
     mathliveReady().then(() => { if (alive) setFieldReady(true) }, (problem) => {
-      if (alive) setError(`公式编辑组件加载失败：${problem.message}`)
+      if (!alive) return
+      setLoadFailed(true)
+      setError(`公式编辑组件加载失败：${problem.message}`)
     })
     return () => { alive = false }
-  }, [])
+  }, [attempt])
+
+  /* Everything the two effects above may have loaded, dropped so the next attempt
+   * starts from the network rather than from a rejected promise. */
+  function retryLoad() {
+    scriptCache.clear()
+    katexReady.reset()
+    convertReady.reset()
+    mathliveReady.reset()
+    setLoadFailed(false)
+    setReady(false)
+    setFieldReady(false)
+    clearError()
+    setAttempt((value) => value + 1)
+  }
 
   /* Source -> field. Skipped when the two already agree, which is the case for
    * every edit made inside the field: rewriting the value there would move the
@@ -1900,6 +1939,19 @@ function FormulaEditor(props) {
   const say = (message, kind) => {
     setStatus(message)
     setStatusKind(kind ?? '')
+  }
+
+  /* The error line has two sources: a failed vendor load, which the retry button
+   * can fix, and a failed formula action, which it cannot. These two helpers keep
+   * the message and the retry flag in step, so the button never outlives its
+   * reason — clearing the line or reporting an ordinary error drops the flag. */
+  const clearError = () => {
+    setError('')
+    setLoadFailed(false)
+  }
+  const reportError = (message) => {
+    setError(message)
+    setLoadFailed(false)
   }
 
   /* ---------------------------------------------------------------- *
@@ -2112,7 +2164,7 @@ function FormulaEditor(props) {
       const dataUrl = String(reader.result ?? '')
       setImage(dataUrl)
       lastImage.current = dataUrl
-      setError('')
+      clearError()
       say('图片已就绪，正在识别…')
       void recognize(dataUrl)
     }
@@ -2128,7 +2180,7 @@ function FormulaEditor(props) {
       return
     }
     setBusy(true)
-    setError('')
+    clearError()
     say('识别中…')
     try {
       const response = await fetch(ROUTE_OCR, {
@@ -2163,7 +2215,7 @@ function FormulaEditor(props) {
       say('识别完成，已填入输入框', 'good')
     } catch (problem) {
       const message = problem instanceof Error ? problem.message : String(problem)
-      setError(message)
+      reportError(message)
       say('识别失败', 'bad')
     } finally {
       setBusy(false)
@@ -2214,7 +2266,7 @@ function FormulaEditor(props) {
   const pickWord = async (item) => {
     const text = requireTex()
     if (text === null) return
-    setError('')
+    clearError()
     try {
       if (item.id === 'word') {
         const vendor = await convertReady()
@@ -2249,7 +2301,7 @@ function FormulaEditor(props) {
         say('已导出 formula.docx', 'good')
       }
     } catch (problem) {
-      setError(`转换失败：${problem.message}`)
+      reportError(`转换失败：${problem.message}`)
       say('操作失败', 'bad')
     }
   }
@@ -2362,7 +2414,7 @@ function FormulaEditor(props) {
           commit('')
           setImage(null)
           lastImage.current = null
-          setError('')
+          clearError()
           say('已清空')
           if (field.current !== null) field.current.value = ''
         },
@@ -2408,7 +2460,15 @@ function FormulaEditor(props) {
       })),
 
     h('div', { className: `dsffe-status${statusKind === 'good' ? ' dsffe-good' : statusKind === 'bad' ? ' dsffe-bad' : ''}` }, status),
-    error.length > 0 ? h('div', { className: 'dsffe-err' }, error) : null,
+    /* Only a failed vendor load offers a retry: the rest of these errors are about
+     * the formula being edited, and reloading the bundles would not change them. */
+    error.length > 0
+      ? h('div', { className: 'dsffe-err' },
+        error,
+        loadFailed
+          ? h('button', { type: 'button', className: 'dsffe-err-retry', onClick: retryLoad }, '重试')
+          : null)
+      : null,
   )
 }
 

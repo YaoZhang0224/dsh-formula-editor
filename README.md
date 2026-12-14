@@ -1,7 +1,7 @@
 # 公式编辑器 · Formula Editor for DeepSeek Harness
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-any%20version-4b6bfb.svg)](https://github.com/deepseek-ai)
+[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.2%20%7C%200.3-4b6bfb.svg)](https://github.com/deepseek-ai)
 [![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#从源码构建--build)
 
 > 在 [DeepSeek Harness](https://github.com/deepseek-ai) 里装一个「公式编辑器」：**图片 → LaTeX → Word 原生可编辑公式**。
@@ -46,7 +46,7 @@
 
 ## 前置要求 · Requirements
 
-- **DeepSeek Harness** 任意版本（`package.json` 的 `engines.dsh` 声明为 `*`，不设下限也不设上限）
+- **DeepSeek Harness 0.2 或 0.3**（`engines.dsh` 声明为 `>=0.2.0-rc.1 <0.4.0-0`）。两个大版本的路由准入机制不同，`index.js` 两条路都走：0.3 用路由的 `auth: 'required'` 交给框架，0.2 退回 `connection.requestRejection` 自查
 - **一个能看图的模型**，用来把图片读成 LaTeX。**装完就能用**：插件直接用你 DSH 里已经配好的模型和 Key，不需要单独填接口、填 Key、申请账号。默认跟随 DSH 当前的默认模型，也可以在插件设置里固定成别的。见 [识别用哪个模型](#识别用哪个模型--which-model)
 - 右侧边栏 Tab 需要 `dsh-better-sidebar`；**没有它插件照样能用**，只是少了右侧 Tab 和设置面板，左侧整页入口不受影响
 
@@ -60,7 +60,7 @@
 
 ```
 plugin_manager install_bundle({
-  target: 'https://github.com/YaoZhang0224/dsh-formula-editor/releases/download/v1.1.2/dsh-formula-editor-1.1.2.tgz'
+  target: 'https://github.com/YaoZhang0224/dsh-formula-editor/releases/download/v1.1.3/dsh-formula-editor-1.1.3.tgz'
 })
 ```
 
@@ -103,13 +103,13 @@ plugin_manager install_bundle({ target: 'D:\\tools\\dsh-formula-editor' })
 ```bash
 git clone https://github.com/YaoZhang0224/dsh-formula-editor
 cd dsh-formula-editor
-npm run pack     # → dist/dsh-formula-editor-1.1.2.tgz
+npm run pack     # → dist/dsh-formula-editor-1.1.3.tgz
 ```
 
 把 `.tgz` 发给别人，对方：
 
 ```
-plugin_manager install_bundle({ target: 'C:\\Users\\me\\Downloads\\dsh-formula-editor-1.1.2.tgz' })
+plugin_manager install_bundle({ target: 'C:\\Users\\me\\Downloads\\dsh-formula-editor-1.1.3.tgz' })
 ```
 
 也支持 HTTP 地址。
@@ -191,6 +191,8 @@ plugin_manager remove_bundle({ target: 'dsh-formula-editor' })
 - **符号面板** —— 11 个类别框，点 `▾` 展开同类符号与函数
 - **工具栏** —— 清空 / 撤销 / 重做 / 换行 / `T` 数学样式
 - **复制LaTeX ▾** 与 **复制MathML(Word) ▾** 两个主按钮
+
+引擎脚本（KaTeX / MathLive）是从插件自己的路由上取的。万一这次没取到——比如正好在更新插件——红字旁边会有一个「重试」，点它就会把缓存清掉重新拉，不用刷新整个页面。
 
 ### 复制到 Word 的正确姿势
 
@@ -278,18 +280,26 @@ MathLive 的 `<math-field>` 是 contenteditable + shadow DOM，和 React 一起�
 
 前缀**不能带尾斜杠**：`webServer.match` 只接受 `pathname === prefix || pathname.startsWith(prefix + '/')`。
 
-**准入交给 DSH 的 `connection` 服务，插件不自己写判断。** 三条路由的第一行都是：
+**准入交给 DSH，插件不自己写判断。** 三条路由都声明 `auth: 'required'`：
 
 ```js
-const rejection = connection.requestRejection(req)   // undefined 才继续
-if (rejection !== undefined) { /* 401 或 403 */ }
+ctx.webServer.register({
+  kind: 'exact',
+  path: ROUTE_OCR,
+  auth: 'required',          // 省略 = 匿名放行，等于把路由公开给任何能连上端口的页面
+  handler: (req, res, peer) => { /* peer 是框架已准入的身份 */ },
+})
 ```
 
-`requestRejection` 做两件事：先过 Host/Origin 围栏（`Host` 必须是本机或 `trustedHosts` 里声明过的地址、`sec-fetch-site` 不能是 `cross-site`、有 `Origin` 时必须与 `Host` 一致），再验浏览器会话 cookie。这也正是 `@deepseek-ai/dsh-host-open-in-app` 等 DSH 自带 host 插件的做法。
+DSH 0.3 在 dispatch **之前**解析这条策略：WebServer 拿 `webserver/authorize` 的裁决，`Connection` 过 Host/Origin 围栏（`Host` 必须是本机或 `trustedHosts` 里声明过的地址、`sec-fetch-site` 不能是 `cross-site`、有 `Origin` 时必须与 `Host` 一致），再验浏览器会话 cookie，通过后把 `Peer` 作为第三个参数交给 handler。这也正是 `@deepseek-ai/dsh-host-open-in-app` 等 DSH 自带 host 插件的做法。
+
+**handler 里不再重复检查。** 老版本在 handler 里调 `connection.requestRejection(req)` 自己判，这条路径在 DSH 0.3 上已经被删掉（`Connection` 移除了 `requestRejection`、`BrowserAuth`、`admitConnection`），于是每次调用都落进「服务答不了」的分支、返回 503——`mathlive.min.js` 拿到 503，编辑器就停在「加载公式组件…」加一行红字。这就是 1.1.2 在新版 DSH 上的故障。
+
+`index.js` 里保留了一条兼容分支：handler 收到 `peer` 就直接放行，收不到（DSH 0.2 没有路由策略也没有 Peer）才退回 `requestRejection`。同一次安装要能同时跑在 0.2 和 0.3 上，所以两边都得留。
 
 为什么不自己比较 `Origin === Host`：**DNS 重绑定的时候两个头里都是攻击者的域名**，比出来的结果永远是「一致」。而设置路由能改插件用哪个 provider / model、OCR 路由会把你的截图交给模型，一旦放行，攻击者只要把自己的地址填成 provider，再触发一次识别，截图就发出去了。会话 cookie 这一层也补上了——脚本发起的请求没有 cookie，直接 401。
 
-`connection` 写在 `inject` 里，所以 profile 里没有这个服务时插件不会挂载路由，而不是挂载一组无人看守的路由。
+`connection` 仍写在 `inject` 里：DSH 0.2 的兼容分支需要它，没有这个服务的 profile 干脆不挂路由，而不是挂一组无人看守的路由。
 
 ---
 
@@ -300,7 +310,7 @@ git clone https://github.com/YaoZhang0224/dsh-formula-editor
 cd dsh-formula-editor
 npm run build        # src/*.js → client.js
 npm run icon         # scripts/icon-source.png → icon.png
-npm run pack         # → dist/dsh-formula-editor-1.1.2.tgz
+npm run pack         # → dist/dsh-formula-editor-1.1.3.tgz
 ```
 
 仓库**没有 npm 依赖**（`dependencies` 与 `devDependencies` 都是空的），所以**不需要 `npm install`**。`client.js` 已内联全部转换模块，`assets/` 与 `vendor/` 都在仓库里，构建和运行都不联网。
@@ -330,7 +340,7 @@ npm run test:all     # 全部
 | --- | --- |
 | `scripts/test-convert.mjs` | 12 个公式（重音 / 矩阵 / 积分 / 根式 / cases）走完整转换管线 |
 | `scripts/test-symbols.mjs` | 272 个符号逐项过 temml，10 种样式，`splitInsert` 契约 |
-| `scripts/test-host.mjs` | 三条 Host 路由的状态码与错误分支；`connection` 围栏的 401/403 分支；用 stub 的 `llm`/`attachments` 跑完整识别，不需要 Key 也不联网 |
+| `scripts/test-host.mjs` | 三条 Host 路由的状态码与错误分支；路由必须声明 `auth: 'required'`；模拟 0.3 的框架准入（401/403 在 dispatch 前拦下、handler 不再自查）与 0.2 的自查兼容分支；用 stub 的 `llm`/`attachments` 跑完整识别，不需要 Key 也不联网 |
 | `scripts/test-relocate.mjs` | 把插件复制到**带空格**的新路径，断言仍能 import、资产齐全、无绝对路径残留 |
 | `test/browser/run.mjs` | 无头 Chrome 跑真实 React 组件：注册元数据、两个菜单的标签与剪贴板输出、Word 剪贴板 payload、MathLive 双向同步、11 个符号图库逐项渲染、撤销重做、导航图标网格 |
 
@@ -352,7 +362,7 @@ npm run verify       # → INSTALL OK
 
 ```
 dsh-formula-editor/
-├── index.js                 Host 半边：OCR / 设置 / 资产三条同源路由（connection 围栏）
+├── index.js                 Host 半边：OCR / 设置 / 资产三条同源路由（auth: 'required' + 0.2 兼容）
 ├── client.js                构建产物：Client 半边（__ModuleLoader__ 注册 + 内联转换模块）
 ├── package.json             dsh.bundle.patch + dsh.client(platform: web)
 ├── cordis.patch.yml         bundle patch（insert 一条 id: dsh-formula-editor）

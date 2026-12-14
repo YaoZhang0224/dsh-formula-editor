@@ -8,12 +8,14 @@
  *   GET|POST /plugins/dsh-formula-editor/settings  which model the editor uses
  *   GET  /plugins/dsh-formula-editor/assets/*   the KaTeX font files the preview needs
  *
- * Every route asks the composition's `connection` service for a rejection before it does
- * anything (`requestRejection`). That is DSH's own Host/Origin fence plus its
- * browser-session cookie: it rejects a `Host` that is not loopback or a configured
- * `trustedHosts` authority, a cross-site `sec-fetch-site`, an `Origin` that disagrees
- * with `Host`, and any request without a valid signed cookie. Comparing `Origin` with
- * `Host` alone is not enough — under DNS rebinding both carry the attacker's name.
+ * Admission is DSH's, not this plugin's: every route registers with
+ * `auth: 'required'`, so WebServer resolves the policy before dispatch and hands the
+ * admitted Peer to the handler. That is the Host/Origin fence (a `Host` that is not
+ * loopback or a configured `trustedHosts` authority, a cross-site `sec-fetch-site`, an
+ * `Origin` that disagrees with `Host`) plus the browser-session cookie. Comparing
+ * `Origin` with `Host` alone is not enough — under DNS rebinding both carry the
+ * attacker's name. DSH 0.2 has no route policy and no Peer, so the handler still asks
+ * `connection.requestRejection` for the same verdict there.
  *
  * ## Why there is no API key here
  *
@@ -241,18 +243,22 @@ function connectionOf(ctx) {
 }
 
 /**
- * Refuse a request DSH's trust fence will not admit.
+ * Refuse a request this plugin's route did not get an admitted Peer for.
  *
- * This is the plugin's whole admission story, and it is deliberately DSH's rather than a
- * hand-rolled check. `requestRejection` applies the Host/Origin fence (Host must be
- * loopback or a configured `trustedHosts` authority, `sec-fetch-site` must not be
- * cross-site, and `Origin` — when present — must agree with `Host`) and then the
- * browser-session cookie. A local `Origin === Host` comparison is not a substitute: under
- * DNS rebinding both headers carry the attacker's name, so it passes the attacker.
+ * Under DSH 0.3 the route's `auth: 'required'` policy already ran: WebServer asked
+ * `webserver/authorize` for a decision, Connection applied its Host/Origin fence and
+ * credential verification, and the handler was reached with the admitted `peer`. That
+ * is the whole check, and re-running it here would only duplicate DSH's work.
+ *
+ * Under DSH 0.2 there is no route policy and no Peer argument, so the same verdict is
+ * asked for directly through `connection.requestRejection`. A profile whose
+ * `connection` cannot answer either way mounts no routes at all (see `inject`), so this
+ * second branch is the compatibility path, not an unguarded one.
  *
  * @returns true when this request has been answered and the caller must stop.
  */
-function rejectUntrusted(ctx, req, res) {
+function rejectUntrusted(ctx, req, res, peer) {
+  if (peer !== undefined) return false
   const connection = connectionOf(ctx)
   if (connection === undefined || typeof connection.requestRejection !== 'function') {
     json(res, 503, { error: 'connection-unavailable' })
@@ -457,8 +463,9 @@ export function apply(ctx, config) {
     () => ctx.webServer.register({
       kind: 'exact',
       path: ROUTE_OCR,
-      handler: (req, res) => {
-        if (rejectUntrusted(ctx, req, res)) return
+      auth: 'required',
+      handler: (req, res, peer) => {
+        if (rejectUntrusted(ctx, req, res, peer)) return
         if (!admitJson(req, res)) return
         void (async () => {
           let body
@@ -508,8 +515,9 @@ export function apply(ctx, config) {
     () => ctx.webServer.register({
       kind: 'exact',
       path: ROUTE_SETTINGS,
-      handler: (req, res) => {
-        if (rejectUntrusted(ctx, req, res)) return
+      auth: 'required',
+      handler: (req, res, peer) => {
+        if (rejectUntrusted(ctx, req, res, peer)) return
         void (async () => {
           if (req.method === 'GET') {
             const current = settingsOf(config)
@@ -585,8 +593,9 @@ export function apply(ctx, config) {
     () => ctx.webServer.register({
       kind: 'prefix',
       path: ROUTE_ASSETS,
-      handler: (req, res) => {
-        if (rejectUntrusted(ctx, req, res)) return
+      auth: 'required',
+      handler: (req, res, peer) => {
+        if (rejectUntrusted(ctx, req, res, peer)) return
         void serveAsset(req, res, new URL(req.url ?? '/', 'http://x').pathname).catch((error) => {
           ctx.logger?.warn?.(error)
           if (!res.headersSent) res.writeHead(500)
