@@ -56,8 +56,15 @@ const MAX_BODY_BYTES = 24 * 1024 * 1024
 /** Whole-call budget for one recognition, including queueing at the provider. */
 const OCR_TIMEOUT_MS = 120_000
 
-/** Plenty for one formula; a runaway answer is cut off rather than streamed forever. */
-const MAX_OUTPUT_TOKENS = 4096
+/**
+ * Plenty for one formula; a runaway answer is cut off rather than streamed forever.
+ *
+ * Kept deliberately low because a reasoning model's hidden thinking is billed against
+ * this same budget: the wall time of one recognition is the whole completion divided by
+ * the route's token rate, so a cap that only exists to stop a runaway is also the worst
+ * case the user can be made to wait.
+ */
+const MAX_OUTPUT_TOKENS = 2048
 
 /** Image media types the `attachments` service accepts. */
 const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
@@ -81,6 +88,8 @@ const OCR_PROMPT = [
   '- No markdown fences, no $$ delimiters, no explanation, no leading or trailing blank text.',
   '- Use standard LaTeX math commands (\\frac, \\sqrt, \\int, \\sum, \\begin{pmatrix} ... \\end{pmatrix}, ...).',
   '- Preserve subscripts, superscripts, limits, accents and delimiters exactly as drawn.',
+  '- Tell Greek letters from Latin look-alikes: the Greek nu is \\nu, never a Latin v; alpha is \\alpha, sigma \\sigma, lambda \\lambda.',
+  '- Write an equals sign as =, never as \\equiv.',
   '- If the image holds several formulas, join them with \\\\ on one display line.',
   '- If the image holds no formula, return exactly: NONE',
 ].join('\n')
@@ -141,6 +150,32 @@ function settingsOf(config) {
 function supportsImage(info) {
   const modalities = info?.inputModalities
   return Array.isArray(modalities) && modalities.includes('image')
+}
+
+/**
+ * Effort ids that ask a model to think least, in the order this plugin prefers them.
+ *
+ * Recognition is transcription, not reasoning: there is nothing to plan, and a formula
+ * either reads correctly or does not. Asking for the lightest effort a model declares is
+ * therefore free quality-wise, and on the reasoning models that dominate this route it is
+ * the difference between one second and half a minute of invisible thinking.
+ */
+const LIGHTEST_EFFORTS = ['off', 'none', 'minimal', 'low']
+
+/**
+ * The lightest reasoning effort a resolved model declares.
+ *
+ * `undefined` when the model exposes no efforts at all, so the caller passes no effort and
+ * the adapter keeps its own default — naming an effort the model never declared would be
+ * rejected by `resolveCallWithInfo` before any provider I/O.
+ */
+function lightestEffort(info) {
+  const efforts = info?.reasoning?.efforts
+  if (!Array.isArray(efforts)) return undefined
+  for (const wanted of LIGHTEST_EFFORTS) {
+    if (efforts.some((effort) => effort.id === wanted)) return wanted
+  }
+  return undefined
 }
 
 /**
@@ -207,7 +242,7 @@ async function pickRoute(ctx, settings) {
     if (!supportsImage(info)) {
       return { ok: false, error: 'model-not-vision', provider: settings.provider, model: settings.model }
     }
-    return { ok: true, provider: settings.provider, model: settings.model, source: 'config' }
+    return { ok: true, provider: settings.provider, model: settings.model, source: 'config', effort: lightestEffort(info) }
   }
 
   let current
@@ -220,7 +255,13 @@ async function pickRoute(ctx, settings) {
     try {
       const info = await llm.resolveModelInfo(current.provider, current.model)
       if (supportsImage(info)) {
-        return { ok: true, provider: current.provider, model: current.model, source: 'default' }
+        return {
+          ok: true,
+          provider: current.provider,
+          model: current.model,
+          source: 'default',
+          effort: lightestEffort(info),
+        }
       }
     } catch {
       /* a stale default is not an error: the catalog below may still answer */
@@ -229,7 +270,15 @@ async function pickRoute(ctx, settings) {
 
   const candidates = await listVisionModels(llm)
   if (candidates.length === 0) return { ok: false, error: 'no-vision-model' }
-  return { ok: true, provider: candidates[0].provider, model: candidates[0].model, source: 'auto' }
+  const chosen = candidates[0]
+  let effort
+  try {
+    effort = lightestEffort(await llm.resolveModelInfo(chosen.provider, chosen.model))
+  } catch {
+    /* the catalog said this model exists; failing to describe it is not a reason to refuse */
+    effort = undefined
+  }
+  return { ok: true, provider: chosen.provider, model: chosen.model, source: 'auto', effort }
 }
 
 /**
@@ -315,16 +364,36 @@ function admitJson(req, res) {
   return true
 }
 
-/** Strip the wrappers a chat model adds around a bare source answer. */
+/** How the editor writes a second display line inside one formula. */
+const DISPLAY_BREAK = ' \\\\ '
+
+/**
+ * Strip the wrappers a chat model adds around a bare source answer.
+ *
+ * Models differ in how they fence an answer: some return one bare line, some wrap each
+ * formula in `$$ … $$`, some number their equations and hand back an `align` block. All of
+ * those are legitimate LaTeX and none of them is what this field wants, so the clean-up
+ * normalizes rather than merely trims: display delimiters become this editor's `\\`
+ * separator, equation numbers and labels are dropped (they belong to the paper, not to the
+ * field), and `align` becomes `aligned` because the field is one inline formula.
+ */
 export function cleanLatex(raw) {
   let text = String(raw ?? '').trim()
   if (text.length === 0) return ''
   text = text.replace(/^```[a-zA-Z]*\s*/u, '').replace(/```$/u, '').trim()
+  /* Several formulas may arrive as separate display blocks: one line, joined by `\\`. */
+  const blocks = text.split(/\s*\$\$\s*/u).map((block) => block.trim()).filter((block) => block.length > 0)
+  if (blocks.length > 1) text = blocks.join(DISPLAY_BREAK)
   text = text.replace(/^\\\[/u, '').replace(/\\\]$/u, '').trim()
   text = text.replace(/^\\\(/u, '').replace(/\\\)$/u, '').trim()
   text = text.replace(/^\$\$/u, '').replace(/\$\$$/u, '').trim()
   text = text.replace(/^\$/u, '').replace(/\$$/u, '').trim()
   text = text.replace(/^latex\s*[:：]\s*/iu, '').trim()
+  text = text.replace(/\\tag\*?\{[^{}]*\}/gu, '').replace(/\\label\{[^{}]*\}/gu, '').replace(/\\nonumber\b/gu, '')
+  text = text
+    .replace(/\\begin\{align\*?\}/gu, '\\begin{aligned}')
+    .replace(/\\end\{align\*?\}/gu, '\\end{aligned}')
+  text = text.replace(/[ \t]+$/gmu, '').trim()
   if (/^none$/iu.test(text)) return ''
   return text
 }
@@ -352,6 +421,10 @@ export function decodeImageDataUrl(dataUrl) {
  * same screenshot into a conversation. Only `text-delta` chunks are kept; a reasoning
  * model's thinking never reaches the LaTeX box.
  *
+ * The call asks for the lightest reasoning effort the route declares (see
+ * {@link lightestEffort}): this is transcription, and the answer is one short line of
+ * source, so any thinking the model does is time the user spends looking at a spinner.
+ *
  * @returns the cleaned source, or an empty string when the model found no formula.
  */
 async function recognize({ ctx, route, image }) {
@@ -362,7 +435,9 @@ async function recognize({ ctx, route, image }) {
 
   const ref = await attachments.saveImage({ data: image.data, mediaType: image.mediaType, name: 'formula.png' })
   const signal = AbortSignal.timeout(OCR_TIMEOUT_MS)
-  const prepared = await llm.prepareCall({ provider: route.provider, model: route.model, maxTokens: MAX_OUTPUT_TOKENS }, signal)
+  const request = { provider: route.provider, model: route.model, maxTokens: MAX_OUTPUT_TOKENS }
+  if (route.effort !== undefined) request.reasoningEffort = route.effort
+  const prepared = await llm.prepareCall(request, signal)
   const messages = [{
     role: 'user',
     content: [
@@ -490,13 +565,15 @@ export function apply(ctx, config) {
             json(res, 400, { error: route.error, detail, provider: route.provider ?? '', model: route.model ?? '' })
             return
           }
+          const started = Date.now()
           try {
             const latex = await recognize({ ctx, route, image })
+            const ms = Date.now() - started
             if (latex.length === 0) {
-              json(res, 200, { latex: '', empty: true, provider: route.provider, model: route.model })
+              json(res, 200, { latex: '', empty: true, provider: route.provider, model: route.model, ms })
               return
             }
-            json(res, 200, { latex, provider: route.provider, model: route.model })
+            json(res, 200, { latex, provider: route.provider, model: route.model, ms })
           } catch (error) {
             json(res, 502, {
               error: 'ocr-failed',

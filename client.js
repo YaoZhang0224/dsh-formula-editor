@@ -1210,6 +1210,15 @@ const TAB_ID = 'dsh-formula-editor:editor'
  * selects the panel by the same id the `main` slot is registered under. */
 const PANEL_ID = 'dsh-formula-editor'
 
+/* Longest edge, in pixels, that recognition is allowed to see.
+ *
+ * This is a guard for oversized screenshots, not a speed trick: measured on a 1405x1875
+ * crop of two numbered equations, shrinking to 1200 made the model read `G_f` as `G_i`,
+ * and shrinking to 1600 still mixed up the two denominators. Subscripts are exactly what
+ * a downscale destroys, so the bound sits above ordinary screenshots and only a genuinely
+ * huge capture is scaled — and then only enough to keep the upload and prefill sane. */
+const MAX_IMAGE_EDGE = 2000
+
 /* ------------------------------------------------------------------ *
  * Vendor assets
  * ------------------------------------------------------------------ */
@@ -1259,6 +1268,52 @@ function memoize(load) {
   }
   ready.reset = () => { pending = null }
   return ready
+}
+
+/**
+ * Read a picked image into a data URL, shrinking only an oversized capture.
+ *
+ * The bound exists so a full-window capture cannot cost an upload and a prefill for pixels
+ * no formula occupies; anything inside it is passed through byte for byte, because
+ * re-encoding only loses the subscripts that recognition depends on.
+ *
+ * Decoding never fails the pick: an unreadable or undecodable image still resolves to the
+ * original bytes and the recognition attempt reports what happened.
+ */
+function readImageForOcr(file) {
+  return new Promise((accept, refuse) => {
+    const reader = new FileReader()
+    reader.onerror = () => { refuse(new Error('图片读取失败')) }
+    reader.onload = () => {
+      const original = String(reader.result ?? '')
+      const image = new Image()
+      image.onerror = () => { accept(original) }
+      image.onload = () => {
+        const longest = Math.max(image.naturalWidth, image.naturalHeight)
+        if (longest <= MAX_IMAGE_EDGE) {
+          accept(original)
+          return
+        }
+        const scale = MAX_IMAGE_EDGE / longest
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.max(1, Math.round(image.naturalWidth * scale))
+        canvas.height = Math.max(1, Math.round(image.naturalHeight * scale))
+        const context = canvas.getContext('2d')
+        if (context === null) {
+          accept(original)
+          return
+        }
+        context.drawImage(image, 0, 0, canvas.width, canvas.height)
+        try {
+          accept(canvas.toDataURL('image/png'))
+        } catch {
+          accept(original)
+        }
+      }
+      image.src = original
+    }
+    reader.readAsDataURL(file)
+  })
 }
 
 /** Load KaTeX once, with the stylesheet that points at the bundled fonts. */
@@ -2159,17 +2214,20 @@ function FormulaEditor(props) {
       say('请选择图片文件', 'bad')
       return
     }
-    const reader = new FileReader()
-    reader.onload = () => {
-      const dataUrl = String(reader.result ?? '')
+    void (async () => {
+      let dataUrl
+      try {
+        dataUrl = await readImageForOcr(file)
+      } catch {
+        say('图片读取失败', 'bad')
+        return
+      }
       setImage(dataUrl)
       lastImage.current = dataUrl
       clearError()
       say('图片已就绪，正在识别…')
       void recognize(dataUrl)
-    }
-    reader.onerror = () => { say('图片读取失败', 'bad') }
-    reader.readAsDataURL(file)
+    })()
   }
 
   /** POST the image to the host half and put the answer in the source box. */
@@ -2181,7 +2239,14 @@ function FormulaEditor(props) {
     }
     setBusy(true)
     clearError()
+    const started = Date.now()
     say('识别中…')
+    /* A still spinner reads as a hang once it passes a couple of seconds, and a slow
+       route is exactly when the user starts doubting the plugin. Counting the seconds
+       out loud is what tells them it is working rather than stuck. */
+    const ticker = window.setInterval(() => {
+      say(`识别中… ${((Date.now() - started) / 1000).toFixed(1)} 秒`)
+    }, 200)
     try {
       const response = await fetch(ROUTE_OCR, {
         method: 'POST',
@@ -2189,6 +2254,7 @@ function FormulaEditor(props) {
         body: JSON.stringify({ image: source }),
       })
       const payload = await response.json().catch(() => ({}))
+      window.clearInterval(ticker)
       if (!response.ok) {
         const detail = typeof payload.detail === 'string' ? payload.detail : ''
         if (payload.error === 'no-vision-model') {
@@ -2212,12 +2278,18 @@ function FormulaEditor(props) {
       }
       surface.current = 'area'
       commit(latex)
-      say('识别完成，已填入输入框', 'good')
+      /* Report what actually happened: the elapsed time and the route that answered.
+         "Which model read this, and how long did it take" is the first question a slow
+         recognition raises, and the panel already knows both. */
+      const elapsed = typeof payload.ms === 'number' && payload.ms > 0 ? payload.ms : Date.now() - started
+      const route = typeof payload.model === 'string' && payload.model.length > 0 ? payload.model : '模型'
+      say(`识别完成，已填入输入框（${(elapsed / 1000).toFixed(1)} 秒 · ${route}）`, 'good')
     } catch (problem) {
       const message = problem instanceof Error ? problem.message : String(problem)
       reportError(message)
       say('识别失败', 'bad')
     } finally {
+      window.clearInterval(ticker)
       setBusy(false)
     }
   }

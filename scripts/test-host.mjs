@@ -74,7 +74,13 @@ const MODEL_REPLY = '\\int_{0}^{\\infty} \\frac{x^3}{e^x - 1} \\, dx = \\frac{\\
 const CATALOG = {
   'vision-ai': [
     { id: 'text-only', name: 'Text Only', inputModalities: ['text'] },
-    { id: 'sees-images', name: 'Sees Images', inputModalities: ['text', 'image'] },
+    {
+      id: 'sees-images',
+      name: 'Sees Images',
+      inputModalities: ['text', 'image'],
+      /* A reasoning route: recognition has to ask for its lightest effort, not its default. */
+      reasoning: { efforts: [{ id: 'high', name: 'High' }, { id: 'low', name: 'Low' }], defaultEffort: 'high' },
+    },
   ],
   'plain-ai': [
     { id: 'chat', name: 'Chat', inputModalities: ['text'] },
@@ -514,7 +520,9 @@ assert.equal(answer.latex, MODEL_REPLY)
 assert.equal(answer.provider, 'vision-ai')
 assert.equal(answer.model, 'sees-images')
 assert.equal(calls.length, 1, 'exactly one model call')
-assert.equal(calls[0].config.maxTokens, 4096)
+assert.equal(calls[0].config.maxTokens, 2048)
+assert.equal(calls[0].config.reasoningEffort, 'low', 'recognition asks for the lightest effort the model declares')
+assert.equal(typeof answer.ms, 'number', 'the reply reports how long the recognition took')
 const content = calls[0].options.messages[0].content
 assert.equal(content.length, 2, 'a text instruction and one image')
 assert.equal(content[0].type, 'text')
@@ -526,6 +534,32 @@ assert.equal(published.mediaType, 'image/png')
 assert.deepEqual([...published.data], [...png], 'the published bytes are the uploaded bytes')
 assert.ok(!('apiKey' in calls[0].config), 'no credential is involved anywhere')
 console.log(`ocr: ${elapsed}ms -> ${answer.latex}`)
+
+/* A route that declares no reasoning efforts is called without inventing one: naming an
+ * effort the model never declared is rejected before any provider I/O. */
+const reasoningRoute = CATALOG['vision-ai'][1]
+CATALOG['vision-ai'][1] = { id: 'sees-images', name: 'Sees Images', inputModalities: ['text', 'image'] }
+await call('exact', OCR, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ image: dataUrl }),
+})
+assert.ok(
+  !('reasoningEffort' in calls[calls.length - 1].config),
+  'no effort is invented for a model that declares none',
+)
+CATALOG['vision-ai'][1] = reasoningRoute
+
+/* The clean-up normalizes what models actually return, not just the happy path. */
+const clean = plugin.cleanLatex
+assert.equal(clean('  '), '')
+assert.equal(clean('```latex\n\\frac{a}{b}\n```'), '\\frac{a}{b}')
+assert.equal(clean('$$x^2$$'), 'x^2')
+assert.equal(clean('$$a$$ $$b$$'), 'a \\\\ b', 'separate display blocks become one line')
+assert.equal(clean('NONE'), '')
+const aligned = clean('\\begin{align} x &= 1 \\tag{5} \\end{align}')
+assert.ok(aligned.startsWith('\\begin{aligned}'), 'align becomes aligned')
+assert.ok(!aligned.includes('\\tag'), 'equation numbers are dropped')
 
 /* `NONE` from the model means "no formula", not an error. */
 streamReply = 'NONE'
