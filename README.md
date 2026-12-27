@@ -1,7 +1,7 @@
 # 公式编辑器 · Formula Editor for DeepSeek Harness
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.2%20%7C%200.3-4b6bfb.svg)](https://github.com/deepseek-ai)
+[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.2%20%7C%200.3%20%7C%200.4-4b6bfb.svg)](https://github.com/deepseek-ai)
 [![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#从源码构建--build)
 
 > 在 [DeepSeek Harness](https://github.com/deepseek-ai) 里装一个「公式编辑器」：**图片 → LaTeX → Word 原生可编辑公式**。
@@ -46,7 +46,7 @@
 
 ## 前置要求 · Requirements
 
-- **DeepSeek Harness 0.2 或 0.3**（`engines.dsh` 声明为 `>=0.2.0-rc.1 <0.4.0-0`）。两个大版本的路由准入机制不同，`index.js` 两条路都走：0.3 用路由的 `auth: 'required'` 交给框架，0.2 退回 `connection.requestRejection` 自查
+- **DeepSeek Harness 0.2、0.3 或 0.4**（`engines.dsh` 声明为 `>=0.2.0-rc.1 <0.5.0-0`）。两个路由准入机制不同，`index.js` 两条路都走：0.3 起（含 0.4）用路由的 `auth: 'required'` 交给框架，0.2 退回 `connection.requestRejection` 自查
 - **一个能看图的模型**，用来把图片读成 LaTeX。**装完就能用**：插件直接用你 DSH 里已经配好的模型和 Key，不需要单独填接口、填 Key、申请账号。默认跟随 DSH 当前的默认模型，也可以在插件设置里固定成别的。见 [识别用哪个模型](#识别用哪个模型--which-model)
 - 右侧边栏 Tab 需要 `dsh-better-sidebar`；**没有它插件照样能用**，只是少了右侧 Tab 和设置面板，左侧整页入口不受影响
 
